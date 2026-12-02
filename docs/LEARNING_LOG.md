@@ -87,3 +87,33 @@ Cumulative record of engineering concepts used in implemented work. Each entry n
 - **What:** The `vector` extension is installed per database, and the verification inserts a `vector(3)` column and computes an L2 distance.
 - **Where:** `scripts/db/provision.ps1`, `scripts/db/verify.ps1`.
 - **Why:** Confirms that the extension is present in every database and usable by the non-superuser application role, which is the prerequisite for embedding storage and similarity search.
+
+### Preloaded administration UI with a server definition file
+
+- **What:** pgAdmin starts with a generated `servers.json` that defines the `Versora (Docker)` server.
+- **Where:** `scripts/db/_common.ps1` (`Write-PgAdminConfig`), `infra/compose.yaml` (`PGADMIN_SERVER_JSON_FILE`, `PGADMIN_REPLACE_SERVERS_ON_STARTUP`).
+- **Why:** The database is reachable in the UI without manual setup, and the definition is regenerated from environment configuration rather than stored by hand. Server definitions load only on first launch unless replacement is enabled, so the stack opts into declarative replacement.
+
+### `.pgpass` and `PGPASS_FILE` for imported servers
+
+- **What:** The bootstrap password is supplied through a generated pgpass file, not through `servers.json`.
+- **Where:** `scripts/db/_common.ps1` (`Write-PgAdminConfig`), `infra/compose.yaml` (`PGPASS_FILE`), `scripts/db/verify.ps1`.
+- **Why:** pgAdmin cannot import password fields from server definitions. The entrypoint copies the mounted pgpass file into the pgAdmin user's storage directory, where libpq can use it. The password stays outside tracked files and out of the JSON definition.
+
+### Health-gated sidecar startup
+
+- **What:** Compose starts pgAdmin only after PostgreSQL reports healthy, and `up --wait` waits for pgAdmin's own HTTP health check.
+- **Where:** `infra/compose.yaml` (`depends_on`, `healthcheck`), `scripts/db/up.ps1`.
+- **Why:** pgAdmin performs database initialization and server import at startup. Ordering and a health gate prevent the UI from being announced before it is usable.
+
+### Unprivileged container port under `no-new-privileges`
+
+- **What:** pgAdmin listens on port `8080` inside the container instead of the default port `80`.
+- **Where:** `infra/compose.yaml` (`PGADMIN_LISTEN_PORT`).
+- **Why:** `no-new-privileges` strips the capability needed to bind a privileged port. Keeping the web server above 1024 preserves the hardening option without running the container as root.
+
+### Admin tool as a separate container
+
+- **What:** pgAdmin runs as its own service on the shared Compose network with its own named volume.
+- **Where:** `infra/compose.yaml`, `scripts/db/status.ps1`, `scripts/db/down.ps1`.
+- **Why:** The UI is isolated from the database process, can be replaced independently, and communicates over the service name `postgres` rather than a host port. It remains a development-only component.

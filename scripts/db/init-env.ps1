@@ -23,6 +23,7 @@ if ((Test-Path -LiteralPath $Path) -and -not $Force) {
 
 $lines = Get-Content -LiteralPath $template
 $backupDirectory = (Join-Path $env:USERPROFILE '.versora\backups').Replace('\', '/')
+$pgadminDirectory = (Join-Path $env:USERPROFILE '.versora\pgadmin').Replace('\', '/')
 $result = foreach ($line in $lines) {
     if ($line -match '^(?<key>[A-Z0-9_]+_PASSWORD)=') {
         $key = $Matches['key']
@@ -30,6 +31,9 @@ $result = foreach ($line in $lines) {
     }
     elseif ($line -match '^VERSORA_DB_BACKUP_DIR=') {
         'VERSORA_DB_BACKUP_DIR=' + $backupDirectory
+    }
+    elseif ($line -match '^VERSORA_PGADMIN_DIR=') {
+        'VERSORA_PGADMIN_DIR=' + $pgadminDirectory
     }
     else {
         $line

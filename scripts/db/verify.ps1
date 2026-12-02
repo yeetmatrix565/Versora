@@ -45,6 +45,11 @@ function Add-CheckFromException {
 $values = Read-DbEnv
 $port = [int](Get-EnvValue $values 'VERSORA_DB_PORT')
 $volume = Get-EnvValue $values 'VERSORA_DB_VOLUME'
+$pgadminPort = [int](Get-EnvValue $values 'VERSORA_PGADMIN_PORT')
+$pgadminEmail = Get-EnvValue $values 'PGADMIN_DEFAULT_EMAIL'
+$pgadminDirectory = Get-EnvValue $values 'VERSORA_PGADMIN_DIR'
+$pgadminVolume = Get-EnvValue $values 'VERSORA_PGADMIN_VOLUME'
+$superuser = Get-EnvValue $values 'POSTGRES_SUPERUSER'
 $worktrees = Get-WorktreeNames
 
 Assert-DockerEngine
@@ -59,6 +64,13 @@ Write-Host '== Cluster =='
 $health = (& $docker inspect --format '{{.State.Health.Status}}' $containerId).Trim()
 Add-Check 'container health' ($health -eq 'healthy') $health
 
+$pgadminId = (Invoke-Compose -Arguments @('ps', '-q', 'pgadmin') -Capture).Output.Trim()
+if ([string]::IsNullOrWhiteSpace($pgadminId)) {
+    throw 'pgAdmin container is not running. Run scripts\db\up.ps1 first.'
+}
+$pgadminHealth = (& $docker inspect --format '{{.State.Health.Status}}' $pgadminId).Trim()
+Add-Check 'pgAdmin container health' ($pgadminHealth -eq 'healthy') $pgadminHealth
+
 $server = Invoke-BootstrapQuery "SELECT current_setting('server_version') || '|' || current_setting('server_encoding')"
 $serverParts = $server -split '\|'
 Add-Check 'PostgreSQL 18 line' ($serverParts[0] -match '^18\.') $serverParts[0]
@@ -69,6 +81,42 @@ Add-Check 'host authentication is SCRAM' ($hba -eq 'scram-sha-256') $hba
 
 $passwordEncryption = Invoke-BootstrapQuery 'SHOW password_encryption'
 Add-Check 'password_encryption is SCRAM' ($passwordEncryption -eq 'scram-sha-256') $passwordEncryption
+
+Write-Host ''
+Write-Host '== pgAdmin =='
+Add-CheckFromException 'pgAdmin HTTP ping' {
+    $response = Invoke-WebRequest ("http://127.0.0.1:{0}/misc/ping" -f $pgadminPort) -UseBasicParsing -TimeoutSec 5
+    if ($response.StatusCode -ne 200 -or $response.Content -notmatch 'PING') {
+        throw ("status {0}, body {1}" -f $response.StatusCode, $response.Content)
+    }
+}
+
+Add-CheckFromException 'pgAdmin preloaded server definition' {
+    $serversFile = Join-Path $pgadminDirectory 'servers.json'
+    if (-not (Test-Path -LiteralPath $serversFile)) {
+        throw "missing $serversFile"
+    }
+    $definition = Get-Content -LiteralPath $serversFile -Raw | ConvertFrom-Json
+    $entry = $definition.Servers.'1'
+    if ($null -eq $entry) {
+        throw 'server entry 1 is missing'
+    }
+    if ($entry.Host -ne 'postgres' -or [int]$entry.Port -ne 5432 -or $entry.Username -ne $superuser) {
+        throw ("unexpected entry {0}:{1} as {2}" -f $entry.Host, $entry.Port, $entry.Username)
+    }
+}
+
+$pgpassFile = Join-Path $pgadminDirectory 'pgpass'
+$pgpassExists = (Test-Path -LiteralPath $pgpassFile) -and ((Get-Item -LiteralPath $pgpassFile).Length -gt 0)
+Add-Check 'pgAdmin pgpass file exists' $pgpassExists $pgpassFile
+
+$pgadminUserDirectory = $pgadminEmail.Replace('@', '_')
+$pgAdminConnection = Invoke-Compose -Arguments @(
+    'exec', '-T', '-e', "PGPASSFILE=/var/lib/pgadmin/storage/$pgadminUserDirectory/.pgpass",
+    'pgadmin', '/usr/local/pgsql-18/psql',
+    '-h', 'postgres', '-U', $superuser, '-d', 'postgres', '-tAc', 'SELECT 1'
+) -Capture -AllowFailure
+Add-Check 'pgAdmin reaches PostgreSQL using pgpass' ($pgAdminConnection.ExitCode -eq 0 -and $pgAdminConnection.Output.Trim() -eq '1') $pgAdminConnection.Output.Trim()
 
 Write-Host ''
 Write-Host '== Databases and extensions =='
@@ -149,8 +197,16 @@ $addresses = @($listeners | Select-Object -ExpandProperty LocalAddress -Unique)
 $nonLoopback = @($addresses | Where-Object { $_ -notin @('127.0.0.1', '::1') })
 Add-Check 'port bound to loopback only' ($listeners.Count -gt 0 -and $nonLoopback.Count -eq 0) ($addresses -join ', ')
 
+$pgadminListeners = @(Get-NetTCPConnection -LocalPort $pgadminPort -State Listen -ErrorAction SilentlyContinue)
+$pgadminAddresses = @($pgadminListeners | Select-Object -ExpandProperty LocalAddress -Unique)
+$pgadminNonLoopback = @($pgadminAddresses | Where-Object { $_ -notin @('127.0.0.1', '::1') })
+Add-Check 'pgAdmin port bound to loopback only' ($pgadminListeners.Count -gt 0 -and $pgadminNonLoopback.Count -eq 0) ($pgadminAddresses -join ', ')
+
 & $docker volume inspect --format '{{.Name}}' $volume *> $null
 Add-Check "volume $volume exists" ($LASTEXITCODE -eq 0)
+
+& $docker volume inspect --format '{{.Name}}' $pgadminVolume *> $null
+Add-Check "volume $pgadminVolume exists" ($LASTEXITCODE -eq 0)
 
 if (-not $SkipPersistence) {
     Write-Host ''
@@ -244,22 +300,33 @@ try {
     Add-Check 'no secrets or repo-local backups in git status' ($badStatus.Count -eq 0) ($badStatus -join '; ')
 
     $backupDirectory = Get-EnvValue $values 'VERSORA_DB_BACKUP_DIR'
-    $repoRoot = Get-RepoRoot
+    $repoRoot = [System.IO.Path]::GetFullPath((Get-RepoRoot))
     $backupInsideRepo = [System.IO.Path]::GetFullPath($backupDirectory).StartsWith(
-        [System.IO.Path]::GetFullPath($repoRoot),
+        $repoRoot,
         [System.StringComparison]::OrdinalIgnoreCase
     )
     Add-Check 'backup directory is outside the repository' (-not $backupInsideRepo) $backupDirectory
+    $pgadminInsideRepo = [System.IO.Path]::GetFullPath($pgadminDirectory).StartsWith(
+        $repoRoot,
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
+    Add-Check 'pgAdmin directory is outside the repository' (-not $pgadminInsideRepo) $pgadminDirectory
 
-    $secret = Get-WorktreePassword -Values $values -Worktree 'opencode'
-    $leaked = $false
+    $secrets = @(
+        (Get-EnvValue $values 'POSTGRES_SUPERUSER_PASSWORD'),
+        (Get-WorktreePassword -Values $values -Worktree 'opencode'),
+        (Get-EnvValue $values 'PGADMIN_DEFAULT_PASSWORD')
+    )
+    $leakedFiles = @()
     foreach ($trackedFile in @(& git ls-files)) {
-        if (Select-String -Path $trackedFile -SimpleMatch -Pattern $secret -Quiet -ErrorAction SilentlyContinue) {
-            $leaked = $true
-            break
+        foreach ($secret in $secrets) {
+            if (Select-String -Path $trackedFile -SimpleMatch -Pattern $secret -Quiet -ErrorAction SilentlyContinue) {
+                $leakedFiles += $trackedFile
+                break
+            }
         }
     }
-    Add-Check 'generated password absent from tracked files' (-not $leaked)
+    Add-Check 'generated passwords absent from tracked files' ($leakedFiles.Count -eq 0) (($leakedFiles | Select-Object -Unique) -join ', ')
 }
 finally {
     Pop-Location

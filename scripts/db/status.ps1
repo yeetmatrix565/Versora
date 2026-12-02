@@ -14,6 +14,9 @@ $values = Read-DbEnv
 $port = Get-EnvValue $values 'VERSORA_DB_PORT'
 $volume = Get-EnvValue $values 'VERSORA_DB_VOLUME'
 $backupDirectory = Get-EnvValue $values 'VERSORA_DB_BACKUP_DIR'
+$pgadminPort = Get-EnvValue $values 'VERSORA_PGADMIN_PORT'
+$pgadminEmail = Get-EnvValue $values 'PGADMIN_DEFAULT_EMAIL'
+$pgadminVolume = Get-EnvValue $values 'VERSORA_PGADMIN_VOLUME'
 $healthy = $true
 
 Assert-DockerEngine
@@ -39,6 +42,19 @@ if ($health -ne 'healthy') {
     $healthy = $false
 }
 
+$pgadminId = (Invoke-Compose -Arguments @('ps', '-q', 'pgadmin') -Capture).Output.Trim()
+if (-not [string]::IsNullOrWhiteSpace($pgadminId)) {
+    $pgadminHealth = (& $docker inspect --format '{{.State.Health.Status}}' $pgadminId).Trim()
+    Write-Host ("pgAdmin  : http://127.0.0.1:{0}/ (login {1}, health {2})" -f $pgadminPort, $pgadminEmail, $pgadminHealth)
+    if ($pgadminHealth -ne 'healthy') {
+        $healthy = $false
+    }
+}
+else {
+    Write-Host 'pgAdmin  : not running'
+    $healthy = $false
+}
+
 $previousPreference = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
 try {
@@ -57,6 +73,23 @@ else {
 }
 Write-Host "Backups  : $backupDirectory"
 
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $null = & $docker volume inspect --format '{{.Mountpoint}}' $pgadminVolume 2>$null
+    $pgadminVolumeExitCode = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $previousPreference
+}
+if ($pgadminVolumeExitCode -eq 0) {
+    Write-Host "pgAdmin data: $pgadminVolume"
+}
+else {
+    Write-Host "pgAdmin data: $pgadminVolume missing"
+    $healthy = $false
+}
+
 $listeners = @(Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction SilentlyContinue)
 $addresses = @($listeners | Select-Object -ExpandProperty LocalAddress -Unique)
 if ($listeners.Count -eq 0) {
@@ -68,6 +101,20 @@ else {
     Write-Host ("Port     : {0} on {1}" -f $port, ($addresses -join ', '))
     if ($nonLoopback.Count -gt 0) {
         Write-Host '           WARNING: the port is exposed beyond loopback.'
+        $healthy = $false
+    }
+}
+
+$pgadminListeners = @(Get-NetTCPConnection -LocalPort ([int]$pgadminPort) -State Listen -ErrorAction SilentlyContinue)
+if ($pgadminListeners.Count -eq 0) {
+    Write-Host "pgAdmin port: $pgadminPort has no listener"
+    $healthy = $false
+}
+else {
+    $pgadminAddresses = @($pgadminListeners | Select-Object -ExpandProperty LocalAddress -Unique)
+    $pgadminNonLoopback = @($pgadminAddresses | Where-Object { $_ -notin @('127.0.0.1', '::1') })
+    if ($pgadminNonLoopback.Count -gt 0) {
+        Write-Host '           WARNING: pgAdmin is exposed beyond loopback.'
         $healthy = $false
     }
 }

@@ -398,6 +398,54 @@ function Get-BackupDirectory {
     return $directory
 }
 
+function Write-PgAdminConfig {
+    $values = Read-DbEnv
+    $directory = Get-EnvValue $values 'VERSORA_PGADMIN_DIR'
+    $superuser = Get-EnvValue $values 'POSTGRES_SUPERUSER'
+    $superuserPassword = Get-EnvValue $values 'POSTGRES_SUPERUSER_PASSWORD'
+    Assert-UrlSafeSecret $superuserPassword 'POSTGRES_SUPERUSER_PASSWORD'
+
+    if (-not (Test-Path -LiteralPath $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+
+    $servers = @{
+        Servers = @{
+            '1' = @{
+                Name                 = 'Versora (Docker)'
+                Group                = 'Versora'
+                Host                 = 'postgres'
+                Port                 = 5432
+                MaintenanceDB        = 'postgres'
+                Username             = $superuser
+                Comment              = 'Local Compose cluster. Use the published loopback port from the host.'
+                ConnectionParameters = @{
+                    sslmode        = 'prefer'
+                    connect_timeout = 10
+                }
+            }
+        }
+    }
+
+    $json = ($servers | ConvertTo-Json -Depth 8) + "`n"
+    [System.IO.File]::WriteAllText(
+        (Join-Path $directory 'servers.json'),
+        $json,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
+    # pgAdmin does not import password fields from servers.json. The
+    # container entrypoint copies PGPASS_FILE into the user's storage
+    # directory, where libpq can read it. URL-safe passwords contain no
+    # colon, so the colon-delimited format is unambiguous.
+    $pgpass = ('postgres:5432:*:{0}:{1}' -f $superuser, $superuserPassword) + "`n"
+    [System.IO.File]::WriteAllText(
+        (Join-Path $directory 'pgpass'),
+        $pgpass,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+}
+
 function New-DatabaseBackup {
     param(
         [Parameter(Mandatory = $true)][string]$Database,

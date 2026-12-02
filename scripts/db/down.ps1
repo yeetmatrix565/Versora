@@ -15,7 +15,8 @@ if ($Volumes) {
     $values = Read-DbEnv
     $project = Get-EnvValue $values 'VERSORA_DB_PROJECT'
     $volume = Get-EnvValue $values 'VERSORA_DB_VOLUME'
-    Write-Warning "Deleting volume '$volume' from Compose project '$project'. All data in that cluster will be lost."
+    $pgadminVolume = Get-EnvValue $values 'VERSORA_PGADMIN_VOLUME'
+    Write-Warning "Deleting volumes '$volume' and '$pgadminVolume' from Compose project '$project'. All database and pgAdmin data in that cluster will be lost."
     Invoke-Compose -Arguments @('down', '-v', '--remove-orphans')
     Write-Host 'Stack stopped and volume removed.'
     return
